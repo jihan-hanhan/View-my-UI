@@ -30,6 +30,11 @@ import java.util.stream.Collectors;
  * <p>采用「始终记录、随时落盘」——每帧开始时清空，按 F9 写出的永远是<b>你按下 F9 时屏幕上的那一帧</b>。
  * 不需要"先开始采集再打开界面"，也就不存在忘记结束、录到别的界面的问题。
  *
+ * <h2>着色（schema v3 起）</h2>
+ * Minecraft 用全局的 {@code RenderSystem.setShaderColor} 设置着色乘数，
+ * 每次 {@code blit} 调用都会按当前生效的 shader color 做逐通道乘法。
+ * 采集器通过 Mixin hook 这个方法，把当前 ARGB 值存进每个节点。
+ *
  * <p>输出路径固定为 {@code <gameDir>/viewmyui/manifest.json}，用绝对路径避免 cwd 不一致。
  */
 public final class BlitRecorder {
@@ -40,6 +45,9 @@ public final class BlitRecorder {
 
     /** 防止某些界面无限刷 blit 把内存吃光 */
     private static final int MAX_ENTRIES = 8192;
+
+    /** 当前 shaderColor 的打包 ARGB 值；0xFFFFFFFF = 白色不染色（Minecraft 初始化值） */
+    private int currentTint = 0xFFFFFFFF;
 
     /** 纹理像素尺寸缓存：uuid -> [w, h]，取不到记 [-1, -1] */
     private final Map<ResourceLocation, int[]> sizes = new HashMap<>();
@@ -56,6 +64,28 @@ public final class BlitRecorder {
      */
     public void frameStart() {
         entries.clear();
+        currentTint = 0xFFFFFFFF;
+    }
+
+    /**
+     * 由 Mixin 在 {@code RenderSystem.setShaderColor(r,g,b,a)} 调用。
+     * 把当前的着色乘数打成 ARGB int，供后续所有 blit 节点带上。
+     *
+     * <p>注意：alpha 通道也参与——半透明 shaderColor 会让源图整体变透明，
+     * 这是 Minecraft 的真实渲染行为（虽然 GUI 里极少这么用）。
+     */
+    public void setShaderColor(float r, float g, float b, float a) {
+        int ri = clampFloatToByte(r);
+        int gi = clampFloatToByte(g);
+        int bi = clampFloatToByte(b);
+        int ai = clampFloatToByte(a);
+        currentTint = (ai << 24) | (ri << 16) | (gi << 8) | bi;
+    }
+
+    private static int clampFloatToByte(float v) {
+        if (v <= 0f) return 0;
+        if (v >= 1f) return 255;
+        return (int) (v * 255f + 0.5f);
     }
 
     /**
@@ -87,7 +117,8 @@ public final class BlitRecorder {
         int srcY = Math.round(v * size[1]);
         int srcW = Math.round(uw * size[0]);
         int srcH = Math.round(vh * size[1]);
-        entries.add(new Entry(texture.toString(), srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH));
+        entries.add(new Entry(texture.toString(), srcX, srcY, srcW, srcH,
+                dstX, dstY, dstW, dstH, currentTint));
     }
 
     private int[] sizeOf(ResourceLocation id) {
@@ -185,8 +216,8 @@ public final class BlitRecorder {
         int height = minecraft.getWindow().getGuiScaledHeight();
         int guiScale = (int) minecraft.getWindow().getGuiScale();
 
-        StringBuilder sb = new StringBuilder(entries.size() * 160 + 256);
-        sb.append("{\n  \"schemaVersion\": 1,\n");
+        StringBuilder sb = new StringBuilder(entries.size() * 180 + 256);
+        sb.append("{\n  \"schemaVersion\": 3,\n");
         sb.append("  \"meta\": {\"minecraft\": \"1.20.1\", \"loader\": \"forge\", \"guiScale\": ")
                 .append(guiScale).append(", \"capturedFrom\": \"runtime\"},\n");
         sb.append("  \"screens\": [{\n");
@@ -201,7 +232,11 @@ public final class BlitRecorder {
                     .append("\",\"src\":[").append(e.srcX()).append(',').append(e.srcY()).append(',')
                     .append(e.srcW()).append(',').append(e.srcH())
                     .append("],\"dst\":[").append(e.dstX()).append(',').append(e.dstY()).append(',')
-                    .append(e.dstW()).append(',').append(e.dstH()).append("],\"z\":").append(i).append('}');
+                    .append(e.dstW()).append(',').append(e.dstH()).append(']');
+            if (e.tint() != 0xFFFFFFFF) {
+                sb.append(",\"tint\":\"#").append(toHex(e.tint())).append('"');
+            }
+            sb.append(",\"z\":").append(i).append('}');
             if (i < entries.size() - 1) {
                 sb.append(',');
             }
@@ -209,6 +244,10 @@ public final class BlitRecorder {
         }
         sb.append("    ]\n  }]\n}\n");
         return sb.toString();
+    }
+
+    private static String toHex(int argb) {
+        return String.format("%08X", argb);
     }
 
     /**
@@ -251,6 +290,7 @@ public final class BlitRecorder {
 
     private record Entry(String texture,
                          int srcX, int srcY, int srcW, int srcH,
-                         int dstX, int dstY, int dstW, int dstH) {
+                         int dstX, int dstY, int dstW, int dstH,
+                         int tint) {
     }
 }

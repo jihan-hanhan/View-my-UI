@@ -54,6 +54,9 @@ public final class BlitRecorder {
     /** 防止某些界面无限刷 blit 把内存吃光 */
     private static final int MAX_ENTRIES = 8192;
 
+    /** 当前 shaderColor 的打包 ARGB 值；0xFFFFFFFF = 白色不染色（Minecraft 初始化值） */
+    private int currentTint = 0xFFFFFFFF;
+
     private static final String GUI_SPRITE_ROOT = "textures/gui/sprites/";
     /** GUI 图集：精灵名到文件名的换算只对这一张图集生效 */
     private static final ResourceLocation GUI_ATLAS =
@@ -83,6 +86,25 @@ public final class BlitRecorder {
     public void frameStart() {
         entries.clear();
         spriteDepth = 0;
+        currentTint = 0xFFFFFFFF;
+    }
+
+    /**
+     * 由 Mixin 在 {@code RenderSystem.setShaderColor(r,g,b,a)} 调用。
+     * 把当前的着色乘数打成 ARGB int，供后续所有绘制节点带上。
+     */
+    public void setShaderColor(float r, float g, float b, float a) {
+        int ri = clampFloatToByte(r);
+        int gi = clampFloatToByte(g);
+        int bi = clampFloatToByte(b);
+        int ai = clampFloatToByte(a);
+        currentTint = (ai << 24) | (ri << 16) | (gi << 8) | bi;
+    }
+
+    private static int clampFloatToByte(float v) {
+        if (v <= 0f) return 0;
+        if (v >= 1f) return 255;
+        return (int) (v * 255f + 0.5f);
     }
 
     /**
@@ -118,7 +140,7 @@ public final class BlitRecorder {
         int srcY = Math.round(v * size[1]);
         int srcW = Math.round(uw * size[0]);
         int srcH = Math.round(vh * size[1]);
-        entries.add(Entry.blit(texture.toString(), srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH));
+        entries.add(Entry.blit(texture.toString(), srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH, currentTint));
     }
 
     /**
@@ -152,7 +174,7 @@ public final class BlitRecorder {
                     sprite, dstX, dstY, dstW, dstH);
         }
         entries.add(Entry.sprite(id, texture.toString(),
-                0, 0, size[0], size[1], dstX, dstY, dstW, dstH, scalingOf(sprite)));
+                0, 0, size[0], size[1], dstX, dstY, dstW, dstH, scalingOf(sprite), currentTint));
     }
 
     /**
@@ -193,7 +215,7 @@ public final class BlitRecorder {
         entries.add(Entry.sprite(sprite.toString(), texture.toString(),
                 srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH,
                 // 取局部时原版忽略 tile / nine_slice，直接拉伸这一块
-                whole ? scalingOf(sprite) : STRETCH_JSON));
+                whole ? scalingOf(sprite) : STRETCH_JSON, currentTint));
     }
 
     /**
@@ -247,13 +269,13 @@ public final class BlitRecorder {
         }
         if (!gui) {
             entries.add(Entry.blit(texture.toString(),
-                    srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH));
+                    srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH, currentTint));
             return;
         }
         boolean whole = srcX == 0 && srcY == 0 && srcW == size[0] && srcH == size[1];
         entries.add(Entry.sprite(name.toString(), texture.toString(),
                 srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH,
-                whole ? scalingOf(name) : STRETCH_JSON));
+                whole ? scalingOf(name) : STRETCH_JSON, currentTint));
     }
 
     private static ResourceLocation spriteTexture(ResourceLocation sprite) {
@@ -465,8 +487,8 @@ public final class BlitRecorder {
         // 1.21.1 的 GUI 缩放是 double（自动缩放可能是 2.5 这类值）
         double guiScale = minecraft.getWindow().getGuiScale();
 
-        StringBuilder sb = new StringBuilder(entries.size() * 200 + 256);
-        sb.append("{\n  \"schemaVersion\": 2,\n");
+        StringBuilder sb = new StringBuilder(entries.size() * 220 + 256);
+        sb.append("{\n  \"schemaVersion\": 3,\n");
         sb.append("  \"meta\": {\"minecraft\": \"1.21.1\", \"loader\": \"neoforge\", \"guiScale\": ")
                 .append(formatScale(guiScale)).append(", \"capturedFrom\": \"runtime\"},\n");
         sb.append("  \"screens\": [{\n");
@@ -489,6 +511,9 @@ public final class BlitRecorder {
             if (e.sprite() != null && e.scaling() != null) {
                 sb.append(",\"scaling\":").append(e.scaling());
             }
+            if (e.tint() != 0xFFFFFFFF) {
+                sb.append(",\"tint\":\"#").append(toHex(e.tint())).append('"');
+            }
             sb.append(",\"z\":").append(i).append('}');
             if (i < entries.size() - 1) {
                 sb.append(',');
@@ -504,6 +529,10 @@ public final class BlitRecorder {
         String text = String.format(Locale.ROOT, "%.3f", scale);
         text = text.replaceAll("0+$", "").replaceAll("\\.$", "");
         return text.isEmpty() ? "1" : text;
+    }
+
+    private static String toHex(int argb) {
+        return String.format("%08X", argb);
     }
 
     /**
@@ -584,21 +613,24 @@ public final class BlitRecorder {
                          String sprite,
                          int srcX, int srcY, int srcW, int srcH,
                          int dstX, int dstY, int dstW, int dstH,
-                         String scaling) {
+                         String scaling,
+                         int tint) {
 
         static Entry blit(String texture,
                           int srcX, int srcY, int srcW, int srcH,
-                          int dstX, int dstY, int dstW, int dstH) {
+                          int dstX, int dstY, int dstW, int dstH,
+                          int tint) {
             return new Entry("blit", texture, null,
-                    srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH, null);
+                    srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH, null, tint);
         }
 
         static Entry sprite(String sprite, String texture,
                             int srcX, int srcY, int srcW, int srcH,
                             int dstX, int dstY, int dstW, int dstH,
-                            String scaling) {
+                            String scaling,
+                            int tint) {
             return new Entry("sprite", texture, sprite,
-                    srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH, scaling);
+                    srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH, scaling, tint);
         }
     }
 }

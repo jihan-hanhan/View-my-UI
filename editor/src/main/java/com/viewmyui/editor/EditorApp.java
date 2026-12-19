@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -93,7 +94,24 @@ public final class EditorApp extends Application {
     private final Set<String> expandedGroups = new HashSet<>();
 
     private Thread watchThread;
-    private volatile boolean watching;
+    /**
+     * 监听线程的代次。每次重启递增，旧线程发现代次变化就退出。
+     *
+     * <p>不能只用一个 {@code watching} 布尔：重启时会先置 false 再置 true，
+     * 而旧线程可能正卡在 {@code registerTree} 这类不可中断的目录遍历里，
+     * 等它回来时标志已经又变回 true，于是旧线程继续永久存活，和新线程一起重复触发重载。
+     */
+    private final AtomicInteger watchGeneration = new AtomicInteger();
+    /** 当前代次的 WatchService：重启时关掉它，唤醒阻塞在 poll 上的旧线程 */
+    private final Object watchLock = new Object();
+    private volatile WatchService activeWatchService;
+
+    /** 文件事件合并：同一时刻只允许一个重排在队列里，避免一次保存触发几十次全量合成 */
+    private final AtomicBoolean reloadQueued = new AtomicBoolean();
+    /** 模态对话框/原生文件选择器的嵌套层数；>0 时把热重载推迟到关闭之后 */
+    private int modalDepth;
+    /** 有模态窗口时收到的热重载请求，等窗口关闭后再执行一次 */
+    private boolean reloadDeferred;
 
     @Override
     public void start(Stage primaryStage) {
@@ -498,14 +516,26 @@ public final class EditorApp extends Application {
         if (initial != null && Files.isDirectory(initial)) {
             chooser.setInitialDirectory(initial.toFile());
         }
-        File file = chooser.showOpenDialog(stage);
+        File file;
+        beginModal();
+        try {
+            file = chooser.showOpenDialog(stage);
+        } finally {
+            endModal();
+        }
         if (file != null) {
             load(file.toPath());
         }
     }
 
     private void editPacks() {
-        List<Path> updated = PackDialog.show(stage, packs);
+        List<Path> updated;
+        beginModal();
+        try {
+            updated = PackDialog.show(stage, packs);
+        } finally {
+            endModal();
+        }
         if (updated.size() == packs.size() && updated.equals(packs)) {
             return;
         }
@@ -525,7 +555,13 @@ public final class EditorApp extends Application {
             status.setText("先载入 manifest 再对比");
             return;
         }
-        CompareDialog.Choice choice = CompareDialog.show(stage, packs);
+        CompareDialog.Choice choice;
+        beginModal();
+        try {
+            choice = CompareDialog.show(stage, packs);
+        } finally {
+            endModal();
+        }
         if (choice == null) {
             return;
         }
@@ -598,6 +634,8 @@ public final class EditorApp extends Application {
     }
 
     private void reload() {
+        // 这次重载已经把最新文件读进来了，延后标记可以清掉，避免关闭对话框后再跑一遍
+        reloadDeferred = false;
         if (manifestPath == null) {
             return;
         }
@@ -1026,7 +1064,13 @@ public final class EditorApp extends Application {
             chooser.setInitialDirectory(manifestPath.getParent().toFile());
         }
         chooser.setInitialFileName((scene == null ? "preview" : scene.id()) + ".png");
-        File out = chooser.showSaveDialog(stage);
+        File out;
+        beginModal();
+        try {
+            out = chooser.showSaveDialog(stage);
+        } finally {
+            endModal();
+        }
         if (out == null) {
             return;
         }
@@ -1051,7 +1095,13 @@ public final class EditorApp extends Application {
         if (manifestPath != null && manifestPath.getParent() != null) {
             chooser.setInitialDirectory(manifestPath.getParent().toFile());
         }
-        File dir = chooser.showDialog(stage);
+        File dir;
+        beginModal();
+        try {
+            dir = chooser.showDialog(stage);
+        } finally {
+            endModal();
+        }
         if (dir == null) {
             return;
         }
@@ -1118,10 +1168,20 @@ public final class EditorApp extends Application {
     // ---------------------------------------------------------------- 热重载
 
     private void restartWatchers() {
-        watching = false;
+        // 代次一变，旧线程即使还在目录遍历里，回到循环时也会自行退出
+        int generation = watchGeneration.incrementAndGet();
+        WatchService old;
+        synchronized (watchLock) {
+            old = activeWatchService;
+            activeWatchService = null;
+        }
+        // 关掉旧 service 能立刻唤醒阻塞在 poll 上的旧线程，不必等 500ms 超时
+        closeQuietly(old);
         if (watchThread != null) {
             watchThread.interrupt();
+            watchThread = null;
         }
+
         List<Path> roots = new ArrayList<>();
         if (manifestPath != null && manifestPath.getParent() != null) {
             roots.add(manifestPath.getParent());
@@ -1130,25 +1190,37 @@ public final class EditorApp extends Application {
         if (roots.isEmpty()) {
             return;
         }
-        watching = true;
-        watchThread = new Thread(() -> watchLoop(List.copyOf(roots)), "viewmyui-watch");
+        watchThread = new Thread(() -> watchLoop(generation, List.copyOf(roots)), "viewmyui-watch");
         watchThread.setDaemon(true);
         watchThread.start();
     }
 
-    private void watchLoop(List<Path> roots) {
+    private void watchLoop(int generation, List<Path> roots) {
         AtomicInteger budget = new AtomicInteger(MAX_WATCH_DIRS);
-        try (WatchService service = FileSystems.getDefault().newWatchService()) {
-            for (Path root : roots) {
-                registerTree(root, service, budget, 0);
+        WatchService service = null;
+        try {
+            service = FileSystems.getDefault().newWatchService();
+            synchronized (watchLock) {
+                // 创建期间可能已经被新一轮重启取代，此时直接放弃这个 service
+                if (generation != watchGeneration.get()) {
+                    closeQuietly(service);
+                    return;
+                }
+                activeWatchService = service;
             }
-            while (watching) {
+            for (Path root : roots) {
+                registerTree(root, service, budget, 0, generation);
+            }
+            while (generation == watchGeneration.get()) {
                 WatchKey key = service.poll(500, TimeUnit.MILLISECONDS);
                 if (key == null) {
                     continue;
                 }
                 boolean changed = false;
                 for (WatchEvent<?> event : key.pollEvents()) {
+                    if (generation != watchGeneration.get()) {
+                        return;
+                    }
                     if (!(key.watchable() instanceof Path dir) || !(event.context() instanceof Path name)) {
                         changed = true;
                         continue;
@@ -1160,28 +1232,95 @@ public final class EditorApp extends Application {
                     changed = true;
                     Path child = dir.resolve(name);
                     if (Files.isDirectory(child)) {
-                        registerTree(child, service, budget, 0);
+                        registerTree(child, service, budget, 0, generation);
                     }
                 }
                 key.reset();
                 if (changed) {
                     // 合并连续写入（PS 保存一张图会产生多个事件）
                     Thread.sleep(250);
-                    if (watching) {
-                        Platform.runLater(this::reload);
+                    if (generation == watchGeneration.get()) {
+                        scheduleReload();
                     }
                 }
             }
-        } catch (InterruptedException ignored) {
-            // 被新一轮监听替换
+        } catch (InterruptedException | ClosedWatchServiceException ignored) {
+            // 被新一轮监听替换：interrupt 或关闭 service 都会走到这里
         } catch (IOException e) {
-            Platform.runLater(() -> status.setText("目录监听失败：" + e.getMessage()));
+            int current = watchGeneration.get();
+            Platform.runLater(() -> {
+                if (current == watchGeneration.get()) {
+                    status.setText("目录监听失败：" + e.getMessage());
+                }
+            });
+        } finally {
+            synchronized (watchLock) {
+                if (activeWatchService == service) {
+                    activeWatchService = null;
+                }
+            }
+            closeQuietly(service);
         }
     }
 
-    private void registerTree(Path root, WatchService service, AtomicInteger budget, int depth)
+    /**
+     * 把一次重载排到 FX 线程：多个文件事件共用同一个排队标记，
+     * 避免保存一张图产生的事件流把 FX 线程淹没在全量合成里。
+     */
+    private void scheduleReload() {
+        if (!reloadQueued.compareAndSet(false, true)) {
+            return;
+        }
+        Platform.runLater(() -> {
+            reloadQueued.set(false);
+            if (modalDepth > 0) {
+                // 模态对话框的嵌套事件循环里不要换场景，等它关掉
+                reloadDeferred = true;
+                return;
+            }
+            reload();
+        });
+    }
+
+    /**
+     * 打开模态对话框/原生文件选择器前调用；期间到达的热重载会被推迟。
+     */
+    private void beginModal() {
+        modalDepth++;
+    }
+
+    /**
+     * 模态窗口关闭后调用。延后的重载用 {@code runLater} 再排一次，
+     * 让当前按钮/对话框的回调先跑完（例如资源包列表已经改完）再合成。
+     */
+    private void endModal() {
+        if (modalDepth > 0) {
+            modalDepth--;
+        }
+        if (modalDepth == 0 && reloadDeferred) {
+            Platform.runLater(() -> {
+                if (modalDepth == 0 && reloadDeferred) {
+                    reload();
+                }
+            });
+        }
+    }
+
+    private static void closeQuietly(WatchService service) {
+        if (service == null) {
+            return;
+        }
+        try {
+            service.close();
+        } catch (IOException | ClosedWatchServiceException ignored) {
+            // 已经关掉了
+        }
+    }
+
+    private void registerTree(Path root, WatchService service, AtomicInteger budget, int depth, int generation)
             throws IOException {
-        if (depth > 8 || budget.get() <= 0 || !Files.isDirectory(root)) {
+        if (generation != watchGeneration.get()
+                || depth > 8 || budget.get() <= 0 || !Files.isDirectory(root)) {
             return;
         }
         budget.decrementAndGet();
@@ -1195,7 +1334,7 @@ public final class EditorApp extends Application {
         try (Stream<Path> children = Files.list(root)) {
             for (Path child : children.toList()) {
                 if (Files.isDirectory(child)) {
-                    registerTree(child, service, budget, depth + 1);
+                    registerTree(child, service, budget, depth + 1, generation);
                 }
             }
         }

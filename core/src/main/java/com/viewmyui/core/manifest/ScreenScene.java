@@ -3,7 +3,9 @@ package com.viewmyui.core.manifest;
 import java.util.List;
 
 /**
- * 一次界面采集的结果（打开一个 Screen 对应一个场景）。
+ * 一次 GUI Screen 采集的结果（打开一个 Screen 对应一个场景）。
+ *
+ * <p>属于 {@link Scene} 的一种（{@code kind = "screen"}）。
  *
  * @param width    界面逻辑宽（GUI scale 之前）
  * @param height   界面逻辑高
@@ -17,9 +19,16 @@ public record ScreenScene(
         int width,
         int height,
         double guiScale,
-        List<BlitNode> nodes) {
+        List<BlitNode> nodes) implements Scene {
+
+    public static final String KIND = "screen";
 
     public ScreenScene {
         nodes = List.copyOf(nodes);
+    }
+
+    @Override
+    public String kind() {
+        return KIND;
     }
 }

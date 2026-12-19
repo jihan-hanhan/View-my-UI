@@ -11,14 +11,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /**
  * 读 {@code manifest.json}。对缺失字段一律给默认值——
  * manifest 是给人看/给工具产的中间产物，不该因为少一个 meta 字段就拒绝加载。
  *
- * <p>同时支持 schema v1（1.20.1：只有 {@code blit}）与 v2（1.21.1：多了 {@code sprite} / {@code scaling}）。
- * 这正是「同一份编辑器服务两代游戏」的关键：v1 的节点读出来就是白色、stretch 的普通 blit。
+ * <p>同时支持 schema v1（1.20.1：只有 {@code blit}）、
+ * v2（1.21.1：多了 {@code sprite} / {@code scaling}）、
+ * v3（当前：{@link BlitNode} 加 tint / blend，顶层升级为多态 {@link Scene}）。
+ *
+ * <p>这正是「同一份编辑器服务两代游戏」的关键：v1 的节点读出来就是白色、stretch 的普通 blit。
  */
 public final class ManifestReader {
 
@@ -35,14 +37,21 @@ public final class ManifestReader {
         int schemaVersion = optInt(root, "schemaVersion", 1);
         UiManifest.Meta meta = readMeta(root.getAsJsonObject("meta"));
 
-        List<ScreenScene> screens = new ArrayList<>();
-        JsonArray screenArray = root.getAsJsonArray("screens");
-        if (screenArray != null) {
-            for (JsonElement element : screenArray) {
-                screens.add(readScreen(element.getAsJsonObject(), meta.guiScale()));
+        // 新写法 scenes（多态）和旧写法 screens 都接受
+        JsonArray sceneArray = root.has("scenes") && root.get("scenes").isJsonArray()
+                ? root.getAsJsonArray("scenes")
+                : root.has("screens") ? root.getAsJsonArray("screens") : null;
+
+        List<Scene> scenes = new ArrayList<>();
+        if (sceneArray != null) {
+            for (JsonElement element : sceneArray) {
+                Scene scene = readScene(element.getAsJsonObject(), meta.guiScale(), schemaVersion);
+                if (scene != null) {
+                    scenes.add(scene);
+                }
             }
         }
-        return new UiManifest(schemaVersion, meta, screens);
+        return new UiManifest(schemaVersion, meta, scenes);
     }
 
     private static UiManifest.Meta readMeta(JsonObject meta) {
@@ -57,13 +66,26 @@ public final class ManifestReader {
                 optString(meta, "capturedFrom", "unknown"));
     }
 
-    private static ScreenScene readScreen(JsonObject screen, double guiScale) {
+    /**
+     * 读一个 scene 元素。缺省 {@code kind} 视为 {@code "screen"}；
+     * 未知 kind（如未来的 "model"）跳过并打 debug 日志（暂没有日志，静默跳过即可）。
+     */
+    private static Scene readScene(JsonObject scene, double guiScale, int schemaVersion) {
+        String kind = optString(scene, "kind", ScreenScene.KIND);
+        if (!ScreenScene.KIND.equals(kind)) {
+            // 未来 Scene 类型会在这里各自分发
+            return null;
+        }
+        return readScreenScene(scene, guiScale, schemaVersion);
+    }
+
+    private static ScreenScene readScreenScene(JsonObject screen, double guiScale, int schemaVersion) {
         List<BlitNode> nodes = new ArrayList<>();
         JsonArray nodeArray = screen.getAsJsonArray("nodes");
         if (nodeArray != null) {
             int index = 0;
             for (JsonElement element : nodeArray) {
-                BlitNode node = readNode(element.getAsJsonObject(), index++);
+                BlitNode node = readNode(element.getAsJsonObject(), index++, schemaVersion);
                 if (node != null) {
                     nodes.add(node);
                 }
@@ -85,9 +107,11 @@ public final class ManifestReader {
      *   <li>{@code sprite}：按约定路径 {@code <ns>:textures/gui/sprites/<path>} 解析成纹理，
      *       src 是整张图，{@code scaling} 描述缩放语义。</li>
      * </ul>
-     * 无法还原的节点（缺 dst 等）跳过。文字/物品等占位节点留到 Phase 4。
+     * 无法还原的节点（缺 dst 等）跳过。文字/物品等占位节点留到后续版本。
+     *
+     * <p>v3 起额外读 tint / blend；v1/v2 的 JSON 缺这些字段时用默认值（纯白 + normal）。
      */
-    private static BlitNode readNode(JsonObject node, int index) {
+    private static BlitNode readNode(JsonObject node, int index, int schemaVersion) {
         String type = optString(node, "type", "blit");
         boolean sprite = "sprite".equals(type);
         if (!sprite && !"blit".equals(type)) {
@@ -116,11 +140,76 @@ public final class ManifestReader {
             src = new int[]{0, 0, dst[2], dst[3]};
         }
 
+        int tint = optTint(node.get("tint"));
+        String blend = optBlend(node.get("blend"));
+
         return new BlitNode(texture,
                 src[0], src[1], src[2], src[3],
                 dst[0], dst[1], dst[2], dst[3],
                 optInt(node, "z", index),
-                readScaling(node.getAsJsonObject("scaling")));
+                readScaling(node.getAsJsonObject("scaling")),
+                tint,
+                blend);
+    }
+
+    /**
+     * tint 接受三种写法：
+     * <ul>
+     *   <li>缺省 → {@code 0xFFFFFFFF}（不染色）；</li>
+     *   <li>字符串 {@code "#RRGGBB"} 或 {@code "#AARRGGBB"}；</li>
+     *   <li>整数（JSON number，直接当 ARGB int）；</li>
+     *   <li>数组 {@code [r, g, b]} 或 {@code [r, g, b, a]}，0~255。</li>
+     * </ul>
+     */
+    private static int optTint(JsonElement tintElement) {
+        if (tintElement == null || tintElement.isJsonNull()) {
+            return BlitNode.NO_TINT;
+        }
+        if (tintElement.isJsonPrimitive()) {
+            if (tintElement.getAsJsonPrimitive().isNumber()) {
+                return tintElement.getAsInt();
+            }
+            String s = tintElement.getAsString().trim();
+            try {
+                if (s.startsWith("#")) {
+                    String hex = s.substring(1);
+                    if (hex.length() == 6) {
+                        return 0xFF000000 | Integer.parseInt(hex, 16);
+                    }
+                    if (hex.length() == 8) {
+                        return (int) Long.parseLong(hex, 16);
+                    }
+                }
+                // 纯数字字符串也按 int 解析
+                return Integer.parseInt(s);
+            } catch (NumberFormatException e) {
+                return BlitNode.NO_TINT;
+            }
+        }
+        if (tintElement.isJsonArray()) {
+            JsonArray arr = tintElement.getAsJsonArray();
+            if (arr.size() >= 3 && arr.size() <= 4) {
+                int r = clamp(arr.get(0).getAsInt(), 0, 255);
+                int g = clamp(arr.get(1).getAsInt(), 0, 255);
+                int b = clamp(arr.get(2).getAsInt(), 0, 255);
+                int a = arr.size() == 4 ? clamp(arr.get(3).getAsInt(), 0, 255) : 255;
+                return (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        return BlitNode.NO_TINT;
+    }
+
+    private static String optBlend(JsonElement blendElement) {
+        if (blendElement == null || blendElement.isJsonNull()) {
+            return BlitNode.DEFAULT_BLEND;
+        }
+        String value = blendElement.getAsString();
+        // 未来这里可以校验枚举值
+        return value;
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     /**
@@ -190,12 +279,5 @@ public final class ManifestReader {
     private static String optString(JsonObject object, String name, String fallback) {
         JsonElement element = object.get(name);
         return element == null || element.isJsonNull() ? fallback : element.getAsString();
-    }
-
-    /** 保留给调试输出的倍率格式：2.0 → "2"，2.5 → "2.5" */
-    static String formatScale(double scale) {
-        String text = String.format(Locale.ROOT, "%.3f", scale);
-        text = text.replaceAll("0+$", "").replaceAll("\\.$", "");
-        return text.isEmpty() ? "1" : text;
     }
 }

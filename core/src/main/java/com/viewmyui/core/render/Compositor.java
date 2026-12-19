@@ -2,7 +2,7 @@ package com.viewmyui.core.render;
 
 import com.viewmyui.core.manifest.BlitNode;
 import com.viewmyui.core.manifest.GuiScaling;
-import com.viewmyui.core.manifest.ScreenScene;
+import com.viewmyui.core.manifest.Scene;
 import com.viewmyui.core.pack.PackResolver;
 
 import javax.imageio.ImageIO;
@@ -73,7 +73,7 @@ public final class Compositor {
         this.scaleMode = scaleMode;
     }
 
-    public BufferedImage render(ScreenScene scene) throws IOException {
+    public BufferedImage render(Scene scene) throws IOException {
         // 「无」才回到游戏的物理分辨率；其余两种是"逻辑像素"对照视图，画布不放大
         double scale = scaleMode == ScaleMode.NONE ? Math.max(1, scene.guiScale()) : 1;
         BufferedImage canvas = new BufferedImage(
@@ -101,7 +101,10 @@ public final class Compositor {
     }
 
     /**
-     * 单次绘制：裁出源矩形，再按缩放语义落到目标矩形。
+     * 单次绘制：裁出源矩形 → 应用 tint 着色 → 按缩放语义落到目标矩形。
+     *
+     * <p>tint 必须在缩放之前做：先着色再缩放只损失一次精度；如果反过来，
+     * 非整数倍缩放引入的插值结果再乘 tint，会让 tint 颜色本身也被"弄脏"。
      *
      * <p>目标矩形先乘 {@code guiScale} 换到物理像素。放大后仍然 1:1 的节点直接整块贴上，
      * 不走任何缩放；其余按 {@link ScaleMode} 采样。
@@ -110,6 +113,9 @@ public final class Compositor {
         BufferedImage source = crop(texture, node);
         if (source == null) {
             return;
+        }
+        if (node.needsTint()) {
+            source = applyTint(source, node.tint());
         }
 
         int dstX = (int) Math.round(node.dstX() * scale);
@@ -123,6 +129,36 @@ public final class Compositor {
                     dstX, dstY, dstW, dstH, scale);
             default -> g.drawImage(scaled(source, dstW, dstH), dstX, dstY, null);
         }
+    }
+
+    /**
+     * Minecraft 的 tint 是逐通道乘法：{@code result = src * tint / 255}，
+     * 其中 alpha 也会参与（半透明 tint 会把源图压透明）。
+     *
+     * <p>输入输出都是 ARGB 的 {@code BufferedImage}，原地修改返回，避免多一次拷贝。
+     */
+    private static BufferedImage applyTint(BufferedImage source, int tint) {
+        int w = source.getWidth();
+        int h = source.getHeight();
+        int[] pixels = source.getRGB(0, 0, w, h, null, 0, w);
+
+        int tr = (tint >>> 16) & 0xFF;
+        int tg = (tint >>> 8) & 0xFF;
+        int tb = tint & 0xFF;
+        int ta = (tint >>> 24) & 0xFF;
+
+        for (int i = 0; i < pixels.length; i++) {
+            int c = pixels[i];
+            int a = (((c >>> 24) & 0xFF) * ta) / 255;
+            int r = (((c >>> 16) & 0xFF) * tr) / 255;
+            int g = (((c >>> 8) & 0xFF) * tg) / 255;
+            int b = ((c & 0xFF) * tb) / 255;
+            pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+
+        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+        out.setRGB(0, 0, w, h, pixels, 0, w);
+        return out;
     }
 
     /**
